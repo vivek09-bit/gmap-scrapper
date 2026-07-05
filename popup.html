@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Maps Lead Scraper</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+
+  <header>
+    <div class="logo">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="10" r="4" stroke="#4ade80" stroke-width="2"/>
+        <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7z" stroke="#4ade80" stroke-width="2" fill="none"/>
+      </svg>
+      Maps Lead Scraper
+    </div>
+    <span id="status-badge" class="badge badge-idle">Idle</span>
+  </header>
+
+  <div id="not-maps" class="alert" style="display:none">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.5" y2="16"/></svg>
+    Open <strong>Google Maps</strong> and search for businesses first.
+  </div>
+
+  <div id="main-ui">
+
+    <div class="field-group">
+      <label for="max-results">Max results</label>
+      <div class="input-row">
+        <input type="number" id="max-results" value="25" min="1" max="500" />
+        <span class="hint">Each listing is opened — takes ~5 s each</span>
+      </div>
+    </div>
+
+    <div class="info-box">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+      Scraper clicks each listing to read phone, website &amp; hours — do not touch the browser while running.
+    </div>
+
+    <div class="btn-row">
+      <button id="btn-start" class="btn btn-primary">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5,3 19,12 5,21"/></svg>
+        Start Scraping
+      </button>
+      <button id="btn-stop" class="btn btn-danger" disabled>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16"/></svg>
+        Stop
+      </button>
+    </div>
+
+    <div id="status-msg" class="status-msg" style="display:none"></div>
+
+    <div id="progress-wrap" style="display:none">
+      <div class="progress-label">
+        <span id="progress-text">Scraping…</span>
+        <span id="progress-count">0 / 0</span>
+      </div>
+      <div class="progress-bar-bg">
+        <div id="progress-bar" class="progress-bar-fill" style="width:0%"></div>
+      </div>
+    </div>
+
+    <div id="results-panel" style="display:none">
+      <div class="results-header">
+        <span id="results-label">0 leads ready</span>
+        <div class="export-btns">
+          <button id="btn-csv" class="btn btn-export">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            CSV
+          </button>
+          <button id="btn-json" class="btn btn-export">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            JSON
+          </button>
+        </div>
+      </div>
+
+      <div class="preview-table-wrap">
+        <table id="preview-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Name</th>
+              <th>Rating</th>
+              <th>Phone</th>
+              <th>Hours</th>
+            </tr>
+          </thead>
+          <tbody id="preview-body"></tbody>
+        </table>
+      </div>
+      <p class="preview-note">Showing first 10 rows · Full data in exported file</p>
+    </div>
+
+  </div><!-- /main-ui -->
+
+  <footer>Scrapes the current Google Maps search view</footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>
