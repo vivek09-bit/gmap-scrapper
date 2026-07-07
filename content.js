@@ -25,39 +25,19 @@
     return str.replace(/[(),\s]/g, '').replace(/^[-–—]/, '').trim();
   }
 
-  // ── Wait for the detail panel to appear or the h1 to change ──────────────────
-  async function waitForPanelChange(previousName, timeoutMs = 8000) {
-    const deadline = Date.now() + timeoutMs;
-    const prevUrl = window.location.href;
-    while (Date.now() < deadline) {
-      await sleep(250);
-
-      // 1. Check if h1 text changed
-      const h1 = document.querySelector('h1.DUwDvf, h1.fontHeadlineLarge, h1');
-      const name = h1?.textContent?.trim();
-      if (name && name !== previousName) return name;
-
-      // 2. Check if URL changed (Google Maps SPA routing)
-      if (window.location.href !== prevUrl) {
-        // Give it a moment to render, then try to get the name again
-        await sleep(300);
-        const h1b = document.querySelector('h1.DUwDvf, h1.fontHeadlineLarge, h1');
-        const nameB = h1b?.textContent?.trim();
-        if (nameB) return nameB;
-      }
-
-      // 3. Check if a detail panel is visible (has the place data container)
-      const panel = document.querySelector('div[role="main"] h1, .m6QErb h1');
-      if (panel) {
-        const pName = panel.textContent?.trim();
-        if (pName && pName !== previousName) return pName;
-      }
-    }
-    return null;
+  // Strip private-use Unicode (Google Material icons), emoji, and non-text chars
+  function stripIcons(str) {
+    if (!str) return '';
+    return str
+      .replace(/[\uE000-\uF8FF\uF0000-\uFFFFD]/g, '') // Private Use Area (icons)
+      .replace(/[\u2700-\u27BF]/g, '')                 // Dingbats
+      .replace(/[\u{1F000}-\u{1FFFF}]/gu, '')          // Emoji & symbols
+      .trim();
   }
 
   // ── Parse the open detail panel ───────────────────────────────────────────────
-  function parseDetailPanel() {
+  // Accepts optional originalHref — the listing URL before Google stripped coordinates.
+  function parseDetailPanel(originalHref) {
     // Find the detail panel container — scopes all queries to avoid page-level noise
     const panel =
       document.querySelector('div[role="main"]') ||
@@ -115,22 +95,35 @@
 
     // ── Website ──
     let website = '';
-    const webAnchor = panel.querySelector('a[data-item-id="authority"], a[class*="website"], a[href*="://"][class*="link"]');
-    if (webAnchor) {
-      website = webAnchor.href || '';
+    // Look specifically for the website button/link in the detail panel
+    const webBtn = panel.querySelector(
+      'a[data-item-id="authority"], ' +     // Google Maps standard
+      'a[class*="website"], ' +
+      'a[href*="://"][class*="link"]'
+    );
+    if (webBtn) {
+      let raw = webBtn.href || webBtn.getAttribute('data-href') || '';
+      // Google sometimes wraps the real URL in a redirect
       try {
-        const u = new URL(website);
+        const u = new URL(raw);
         if (u.hostname.includes('google') && u.searchParams.has('q')) {
-          website = u.searchParams.get('q');
+          raw = u.searchParams.get('q');
+        } else if (u.hostname.includes('google') && u.searchParams.has('url')) {
+          raw = u.searchParams.get('url');
         }
       } catch (_) { }
+      website = raw;
     } else {
-      // Broader fallback — find the first external link that isn't maps.google
+      // Fallback: find the first external link with text "Website" or in a "website" section
       const allLinks = panel.querySelectorAll('a[href^="http"]');
       for (const a of allLinks) {
         try {
           const u = new URL(a.href);
-          if (!u.hostname.includes('google') && !a.href.includes('maps/place')) {
+          const isGoogle = u.hostname.includes('google');
+          const isPlaceLink = a.href.includes('maps/place');
+          const text = cleanText(a.textContent);
+          // Only pick if it looks like a real external link (not Google, not a place page)
+          if (!isGoogle && !isPlaceLink && text.length > 0) {
             website = a.href;
             break;
           }
@@ -140,21 +133,32 @@
 
     // ── Hours / Open Status ──
     let hours = '';
-    const hoursBtn = panel.querySelector('[class*="time"], [class*="hour"], [data-item-id*="hour"], [jsaction*="hour"]');
-    if (hoursBtn) {
-      hours = cleanText(hoursBtn.textContent);
-      // Clean up: remove "Open now" prefix, keep only the core hours text
-      hours = hours.replace(/^(Open\s*(now)?[·•\s]*|Closed\s*[·•\s]*)/i, '').trim();
-      if (hours.length > 60) hours = hours.substring(0, 60);
+    // Try to find the hours row in the panel (text containing time patterns)
+    const allRows = panel.querySelectorAll('[class*="row"], [class*="content"], [jsaction], button, div[class*="fontBody"]');
+    for (const el of allRows) {
+      const t = stripIcons(cleanText(el.textContent));
+      if (!t || t.length > 100) continue;
+      // Match patterns like "Open 24 hours", "Closes soon · 12:30 am", "Open · 9:00 am", etc.
+      if (/(?:Open|Closed|Closes|Opens)\s+(?:\d|soon|24|now|·)/i.test(t) &&
+        !/review|photos?|Updated/i.test(t)) {
+        hours = t.replace(/^(Open\s*(now)?[·•\s–—]*|Closed\s*[·•\s–—]*)/i, '').trim();
+        hours = hours.replace(/\s*Updated\s+by\s+.*/i, '').trim();
+        hours = hours.replace(/\s*Updated\s+.*?\d+\s+(day|week|month|year).*/i, '').trim();
+        if (hours.length > 80) hours = hours.substring(0, 80);
+        break;
+      }
     }
-    if (!hours || hours.length > 60) {
-      // Look for time pattern in nearby text
-      const timeEls = panel.querySelectorAll('[class*="time"], [class*="hour"]');
-      for (const el of timeEls) {
-        const t = cleanText(el.textContent);
-        if (/\d{1,2}:\d{2}\s*(am|pm)/i.test(t) || /(open|closed)\s*(now|·|$)/i.test(t)) {
-          hours = t.replace(/^(Open\s*(now)?[·•\s]*|Closed\s*[·•\s]*)/i, '').trim();
-          if (hours.length > 60) hours = hours.substring(0, 60);
+    // Fallback: scan all panel text for time info
+    if (!hours) {
+      const allText = stripIcons(cleanText(panel.textContent));
+      const lines = allText.split('\n').map(s => s.trim()).filter(Boolean);
+      for (const line of lines) {
+        if (line.length > 80) continue;
+        if (/(?:Open|Closed|Closes|Opens)\s+(?:\d|soon|24|now)/i.test(line) &&
+          !/review|photos?|Updated/i.test(line)) {
+          hours = line.replace(/^(Open\s*(now)?[·•\s–—]*|Closed\s*[·•\s–—]*)/i, '').trim();
+          hours = hours.replace(/\s*Updated\s+by\s+.*/i, '').trim();
+          if (hours.length > 80) hours = hours.substring(0, 80);
           break;
         }
       }
@@ -171,21 +175,30 @@
     }
 
     // ── Short clean Maps URL ──
-    const mapsUrl = window.location.href.split('!')[0];
+    // Use the original href (before Google stripped coordinates) for a clean URL
+    const mapsUrl = originalHref ? originalHref.split('!')[0] : window.location.href.split('!')[0];
 
     // ── Plus Code ──
     let plusCode = '';
-    const pcBtn = panel.querySelector('[data-item-id*="pluscode"], [data-item-id*="olv"]');
-    if (pcBtn) plusCode = cleanText(pcBtn.querySelector('.Io6YTe, .rogA2c')?.textContent);
+    const pcBtn = panel.querySelector('[data-item-id*="pluscode"], [data-item-id*="olv"], [class*="plus"], [data-tooltip*="plus"]');
+    if (pcBtn) {
+      plusCode = cleanText(pcBtn.querySelector('.Io6YTe, .rogA2c, [class*="fontBody"]')?.textContent);
+    }
+    // Fallback: plus codes look like "XXXX+XX City" — search in address text
+    if (!plusCode) {
+      const addrText = address || panel.textContent || '';
+      const pcMatch = addrText.match(/\b([A-Z0-9]{4,8}\+[A-Z0-9]{2,4}\s+\w+)/);
+      if (pcMatch) plusCode = pcMatch[1];
+    }
 
-    // ── Latitude / Longitude / Place ID (from current URL) ──
+    // ── Latitude / Longitude / Place ID ──
+    // Try current URL first, then fallback to originalHref (before Google stripped it)
     let latitude = '', longitude = '', placeId = '';
+    const urlToTry = originalHref || window.location.href;
     try {
-      const u = new URL(window.location.href);
-      // Extract place ID from URL
+      const u = new URL(urlToTry);
       const placeMatch = u.href.match(/!1s([^!&]+)/);
       if (placeMatch) placeId = decodeURIComponent(placeMatch[1]);
-      // Extract lat/lng from URL
       const llMatch = u.href.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
       if (llMatch) {
         latitude = llMatch[1];
@@ -195,22 +208,50 @@
 
     // ── Services / Amenities ──
     let services = '';
-    const serviceEls = panel.querySelectorAll('[class*="highlight"], [class*="amenity"], [class*="service"], [class*="feature"]');
+    // Look for amenity chips / highlight tags in the panel
+    const serviceEls = panel.querySelectorAll(
+      '[class*="highlight"], [class*="amenity"], [class*="service"], [class*="feature"], ' +
+      '[class*="chip"], [class*="tag"], [jsaction*="amenity"], ' +
+      '[class*="badge"], [class*="icon"][class*="label"]'
+    );
     const serviceItems = [];
     serviceEls.forEach(el => {
-      const t = cleanText(el.textContent);
-      if (t && t.length > 1 && t.length < 80) serviceItems.push(t);
+      const t = cleanText(stripIcons(el.textContent));
+      if (t && t.length > 1 && t.length < 80 && !/^\d+$/.test(t)) serviceItems.push(t);
     });
-    if (serviceItems.length) services = serviceItems.join('; ').substring(0, 500);
+    if (serviceItems.length) {
+      services = [...new Set(serviceItems)].join('; ').substring(0, 500);
+    }
+    // Fallback: look for specific amenity keywords in the panel
+    if (!services) {
+      const panelText = panel.textContent || '';
+      const knownAmenities = ['wheelchair', 'accessible', 'parking', 'wifi', 'free wifi',
+        'accepts', 'credit card', 'cash', 'appointment', 'walk-in', 'mask'];
+      const found = knownAmenities.filter(a => panelText.toLowerCase().includes(a));
+      if (found.length) services = found.join('; ');
+    }
 
     // ── Top Review Snippet ──
     let topReview = '';
-    const reviewEls = panel.querySelectorAll('[class*="review"]');
+    // Look for review text containers (not the header/labels)
+    const reviewEls = panel.querySelectorAll(
+      '[class*="review"]:not([class*="header"]):not([class*="tab"]), ' +
+      '[class*="comment"], [class*="testimonial"]'
+    );
     for (const el of reviewEls) {
       const t = cleanText(el.textContent);
-      if (t && t.length > 10 && t.length < 400 && !t.includes('review') && !t.includes('photos')) {
+      if (t && t.length > 15 && t.length < 500 &&
+        !/review/i.test(t) && !/photos?/i.test(t) &&
+        !/^\d+\s*(year|month|week|day)/i.test(t)) {
         topReview = t;
         break;
+      }
+    }
+    // If still empty, try the overall panel text for a quote-like sentence
+    if (!topReview) {
+      const sentences = (panel.textContent || '').match(/[""]([^""]*)[""]/g);
+      if (sentences) {
+        topReview = cleanText(sentences[0].replace(/[""]/g, ''));
       }
     }
 
@@ -226,13 +267,14 @@
       document.querySelector('.m6QErb');
 
     if (!feed) {
-      safeSend({ action: 'status', message: 'Could not find results list. Are you on a Maps search results page?' });
+      safeSend({ action: 'status', message: 'Could not find results list.' });
       return [];
     }
 
     const seen = new Set();
     const items = [];
     let stuckCount = 0;
+    let zoomedOut = false;
 
     while (items.length < maxCards && isScraping) {
       const anchors = feed.querySelectorAll('a[href*="/maps/place"]');
@@ -249,7 +291,34 @@
       safeSend({ action: 'status', message: `Found ${items.length} listings so far, scrolling…` });
 
       const endEl = feed.querySelector('p.fontBodyMedium > span, [class*="end"]');
-      if (endEl?.textContent?.toLowerCase().includes('end')) break;
+      if (endEl?.textContent?.toLowerCase().includes('end')) {
+        // Hit the end — try zooming out once to get more results
+        if (!zoomedOut && items.length < maxCards) {
+          safeSend({ action: 'status', message: `Only ${items.length} found — zooming out to find more…` });
+          const zoomOut = document.querySelector('button[aria-label*="Zoom out"], button[jsaction*="zoom"]');
+          if (zoomOut) {
+            zoomOut.click();
+            await sleep(3000); // wait for new results to load
+            zoomedOut = true;
+            stuckCount = 0;
+            continue; // keep scraping with the zoomed-out view
+          }
+        }
+        break;
+      }
+
+      if (items.length === 0 && !zoomedOut && stuckCount > 2) {
+        // No results at all and stuck — try zooming out
+        safeSend({ action: 'status', message: 'No listings found yet — zooming out…' });
+        const zoomOut = document.querySelector('button[aria-label*="Zoom out"], button[jsaction*="zoom"]');
+        if (zoomOut) {
+          zoomOut.click();
+          await sleep(3000);
+          zoomedOut = true;
+          stuckCount = 0;
+          continue;
+        }
+      }
 
       const prevLen = items.length;
       feed.scrollTop += 2000;
@@ -257,7 +326,20 @@
 
       if (items.length === prevLen) {
         stuckCount++;
-        if (stuckCount >= 5) break;
+        if (stuckCount >= 5) {
+          if (!zoomedOut && items.length < maxCards) {
+            safeSend({ action: 'status', message: `Stuck at ${items.length} — zooming out…` });
+            const zoomOut = document.querySelector('button[aria-label*="Zoom out"], button[jsaction*="zoom"]');
+            if (zoomOut) {
+              zoomOut.click();
+              await sleep(3000);
+              zoomedOut = true;
+              stuckCount = 0;
+              continue;
+            }
+          }
+          break;
+        }
       } else {
         stuckCount = 0;
       }
@@ -266,148 +348,122 @@
     return items.slice(0, maxCards);
   }
 
-  // ── Dispatch a real mouse click (works with React / SPAs) ────────────────────
-  function simulateClick(el) {
-    if (!el) return false;
-    try { el.click(); return true; } catch (_) { }
-    try {
-      ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(type => {
-        el.dispatchEvent(new PointerEvent(type, {
-          bubbles: true, cancelable: true, view: window, button: 0, pointerType: 'mouse'
-        }));
+  // ── Wait for an element matching a selector to appear in the DOM ──────────
+  // Uses MutationObserver — no polling, fires instantly when element appears.
+  function waitForElement(selector, timeoutMs = 10000) {
+    return new Promise((resolve) => {
+      const el = document.querySelector(selector);
+      if (el) return resolve(el);
+
+      const deadline = Date.now() + timeoutMs;
+      const observer = new MutationObserver(() => {
+        const found = document.querySelector(selector);
+        if (found) {
+          observer.disconnect();
+          resolve(found);
+        } else if (Date.now() > deadline) {
+          observer.disconnect();
+          resolve(null);
+        }
       });
-      return true;
-    } catch (_) { }
-    return false;
+      observer.observe(document.body, { childList: true, subtree: true });
+
+      // Fallback timeout
+      setTimeout(() => {
+        observer.disconnect();
+        resolve(document.querySelector(selector) || null);
+      }, timeoutMs);
+    });
   }
 
-  // ── Close the detail panel and go back to search results ─────────────────────
-  async function goBackToResults() {
-    try {
-      // The back arrow (←) in the top-left of the side panel
-      const backBtn = document.querySelector(
-        'button[aria-label*="Back"], ' +
-        'button[jsaction*="back"], ' +
-        'button[jsaction*="close"], ' +
-        'button[aria-label*="Close"], ' +
-        // Google Maps specific — the back arrow in the side panel header
-        'div[class*="section-header"] button, ' +
-        '[class*="back-button"]'
-      );
-      if (backBtn) { simulateClick(backBtn); return true; }
-      // Press Escape as fallback
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      await sleep(200);
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      return true;
-    } catch (_) { return false; }
-  }
+  // ── State machine: persists across full page navigations via sessionStorage ──
+  const STATE_KEY = 'gmaps_scrape';
+  function saveState(s) { try { sessionStorage.setItem(STATE_KEY, JSON.stringify(s)); } catch (_) { } }
+  function loadState() { try { const d = sessionStorage.getItem(STATE_KEY); return d ? JSON.parse(d) : null; } catch (_) { return null; } }
+  function clearState() { try { sessionStorage.removeItem(STATE_KEY); } catch (_) { } }
 
-  // ── Find a listing card in the current DOM by name ──────────────────────────
-  // Returns the clickable CARD CONTAINER (not the <a> tag) to avoid navigation.
-  function findCardByName(name) {
-    const feed = document.querySelector('div[role="feed"]') ||
-      document.querySelector('.m6QErb[aria-label]') ||
-      document.querySelector('.m6QErb');
-    if (!feed) return null;
+  // ── Detect current page type ──────────────────────────────────────────────
+  function isPlacePage() { return window.location.pathname.includes('/place/'); }
+  function isSearchPage() { return window.location.pathname.includes('/search/'); }
 
-    const anchors = feed.querySelectorAll('a[href*="/maps/place"]');
-    for (const a of anchors) {
-      const nameEl = a.querySelector('.fontHeadlineSmall, .qBF1Pd, [class*="fontHeadline"], h3, .heading');
-      const n = nameEl?.textContent?.trim() || a.getAttribute('aria-label') || '';
-      if (n.toLowerCase().includes(name.toLowerCase().substring(0, 20))) {
-        // Return the card container (has jsaction / click handler), NOT the <a>
-        return a.closest('[jsaction], .Nv2PK, .THOPZb') || a.parentElement || a;
+  // ── State machine: runs on EVERY page load ─────────────────────────────────
+  (async function runStateMachine() {
+    const state = loadState();
+    if (!state || state.listings.length === 0) return;
+
+    if (isPlacePage()) {
+      // ── We just landed on a place detail page → scrape it ──
+      const h1 = await waitForElement('h1.DUwDvf, h1.fontHeadlineLarge, h1', 12000);
+      if (!h1) {
+        // Page didn't render properly — skip this one
+        state.listings.shift();
+        saveState(state);
+        window.location.href = state.searchUrl;
+        return;
+      }
+      await sleep(1500);
+
+      // Pass the original listing href to preserve lat/lng/placeId (Google strips them from the URL)
+      const listingHref = state.listings[0]?.href;
+      const lead = parseDetailPanel(listingHref);
+      if (lead) {
+        state.leads.push(lead);
+        // Stream each lead immediately so the popup shows results in real-time
+        safeSend({ action: 'newLead', lead });
+      }
+
+      // Mark this listing as done
+      state.listings.shift();
+      saveState(state);
+
+      // Report progress
+      safeSend({ action: 'progress', count: state.leads.length, total: state.totalCount });
+      await chrome.storage.local.set({ leads: state.leads, lastCount: state.leads.length });
+
+      // Navigate back to search results
+      window.location.href = state.searchUrl;
+
+    } else if (isSearchPage()) {
+      // ── We just returned to search results → go to next listing ──
+      const next = state.listings[0];
+      if (next && next.href) {
+        safeSend({ action: 'status', message: `Opening ${state.leads.length + 1}/${state.totalCount}: ${next.name}` });
+        window.location.href = next.href;
+      } else {
+        // All done
+        const finalLeads = state.leads;
+        clearState();
+        await chrome.storage.local.set({ leads: finalLeads, lastCount: finalLeads.length });
+        safeSend({ action: 'done', count: finalLeads.length });
       }
     }
-    return null;
-  }
+  })();
 
-  // ── Main scrape loop ───────────────────────────────────────────────────────────
-  async function scrapeWithClicks(maxResults, onProgress) {
-    const leads = [];
-
+  // ── Start scraping (called by message listener on search page) ─────────────
+  async function startScrape(maxResults) {
     safeSend({ action: 'status', message: 'Collecting listings…' });
     const listings = await collectIdentifiers(maxResults);
 
     if (listings.length === 0) {
-      safeSend({ action: 'status', message: 'No listings found. Make sure you have search results loaded.' });
-      return leads;
+      safeSend({ action: 'status', message: 'No listings found.' });
+      return { started: false };
     }
 
-    safeSend({ action: 'status', message: `Found ${listings.length} listings — clicking each to read details…` });
+    safeSend({ action: 'status', message: `Found ${listings.length} listings, navigating to each…` });
 
-    // Save the search results URL so we can navigate back if needed
-    const searchUrl = window.location.href.split('!')[0];
+    // Save state & navigate to first listing
+    const state = {
+      listings: listings.slice(1),        // remaining after first
+      leads: [],
+      searchUrl: window.location.href.split('?')[0], // base search URL
+      totalCount: listings.length
+    };
+    saveState(state);
 
-    for (let i = 0; i < listings.length && isScraping; i++) {
-      const { name } = listings[i];
+    // Navigate to first listing (this triggers a full page load)
+    window.location.href = listings[0].href;
 
-      // 0. If URL changed away from search results, go back
-      if (!window.location.href.includes('/search/') && !window.location.href.includes('!1s')) {
-        window.history.back();
-        await sleep(1000);
-      }
-
-      // 1. Find the card fresh in the current DOM
-      let card = findCardByName(name);
-      if (!card) {
-        // Maybe we're inside a detail panel — go back first
-        await goBackToResults();
-        await sleep(800);
-        card = findCardByName(name);
-        if (!card) {
-          // Try navigating back via history
-          window.history.back();
-          await sleep(1200);
-          card = findCardByName(name);
-          if (!card) continue;
-        }
-      }
-
-      // 2. Scroll & click (click the container, NOT the <a> tag — prevents navigation)
-      const currentName = document.querySelector('h1.DUwDvf, h1.fontHeadlineLarge, h1')?.textContent?.trim() || '';
-      try {
-        card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-        await sleep(400);
-        simulateClick(card);
-      } catch (e) {
-        continue;
-      }
-
-      // 3. Wait for the detail panel to open
-      const newName = await waitForPanelChange(currentName, 8000);
-      if (!newName) {
-        // Retry click once
-        const retryCard = findCardByName(name);
-        if (retryCard) {
-          try {
-            retryCard.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-            await sleep(200);
-            simulateClick(retryCard);
-          } catch (_) { }
-          const retryName = await waitForPanelChange(currentName, 5000);
-          if (!retryName) continue;
-        } else {
-          continue;
-        }
-      }
-
-      // 4. Wait for data to render, then parse
-      await sleep(1000);
-
-      const lead = parseDetailPanel();
-      if (lead) {
-        leads.push(lead);
-        onProgress(leads.length, listings.length);
-      }
-
-      // 5. Go back to results for the next listing
-      await goBackToResults();
-      await sleep(800);
-    }
-
-    return leads;
+    return { started: true };
   }
 
   // ── CSV ────────────────────────────────────────────────────────────────────────
@@ -435,28 +491,29 @@
     }
 
     if (msg.action === 'startScrape') {
-      if (isScraping) { sendResponse({ error: 'Already scraping' }); return; }
+      if (loadState()) { sendResponse({ error: 'Already scraping' }); return; }
       isScraping = true;
       scrapedLeads = [];
       const max = Math.min(parseInt(msg.maxResults) || 50, 500);
 
-      scrapeWithClicks(max, (done, total) => {
-        safeSend({ action: 'progress', count: done, total });
-      }).then(leads => {
-        scrapedLeads = leads;
-        isScraping = false;
-        safeSend({ action: 'done', count: leads.length });
+      startScrape(max).then(result => {
+        if (!result.started) {
+          isScraping = false;
+          safeSend({ action: 'done', count: 0 });
+        }
+        sendResponse(result);
       }).catch(err => {
         isScraping = false;
         safeSend({ action: 'error', message: err.message });
+        sendResponse({ started: false });
       });
 
-      sendResponse({ started: true });
       return true;
     }
 
     if (msg.action === 'stopScrape') {
       isScraping = false;
+      clearState();
       sendResponse({ stopped: true });
       return;
     }

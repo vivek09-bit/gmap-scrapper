@@ -119,6 +119,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     // ── From content script (sender.tab is set) ─────────────────────────────
     switch (msg.action) {
+        case 'newLead':
+            state.leads.push(msg.lead);
+            state.scrapedCount = state.leads.length;
+            chrome.storage.local.set({ leads: state.leads, lastCount: state.leads.length });
+            forwardToPopup({ action: 'newLead', lead: msg.lead, count: state.leads.length, total: state.totalTarget });
+            break;
+
         case 'progress':
             state.scrapedCount = msg.count;
             forwardToPopup({ action: 'progress', count: msg.count, total: msg.total });

@@ -16,6 +16,7 @@ const resultsLabel = document.getElementById('results-label');
 const previewBody = document.getElementById('preview-body');
 const btnCSV = document.getElementById('btn-csv');
 const btnJSON = document.getElementById('btn-json');
+const btnCopy = document.getElementById('btn-copy');
 
 let currentTabId = null;
 let maxTarget = 25;
@@ -112,6 +113,31 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   // Only process messages from the background worker (no tab)
   if (sender.tab) return;
 
+  if (msg.action === 'newLead') {
+    // Incremental: append this lead to the results panel in real-time
+    resultsPanel.style.display = 'block';
+    progressWrap.style.display = 'none';
+    resultsLabel.textContent = `${msg.count} leads ready`;
+    // Append to preview table if under 10 rows
+    if (previewBody.children.length < 10 && msg.lead) {
+      const l = msg.lead;
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${msg.count}</td>
+        <td title="${esc(l.name)}">${esc(l.name) || '—'}</td>
+        <td>${l.rating ? '★ ' + esc(l.rating) : '—'}</td>
+        <td>${esc(l.phone) || '—'}</td>
+        <td title="${esc(l.hours)}">${esc(l.hours) || '—'}</td>
+      `;
+      previewBody.appendChild(tr);
+    }
+    // Update progress bar too
+    const total = msg.total || maxTarget;
+    const pct = total > 0 ? Math.min(100, Math.round((msg.count / total) * 100)) : 0;
+    progressBar.style.width = pct + '%';
+    progressCnt.textContent = `${msg.count} / ${total}`;
+  }
+
   if (msg.action === 'progress') {
     const total = msg.total || maxTarget;
     const pct = total > 0 ? Math.min(100, Math.round((msg.count / total) * 100)) : 0;
@@ -185,6 +211,33 @@ btnJSON.addEventListener('click', async () => {
   if (leads.length) download(JSON.stringify(leads, null, 2), `gmaps-leads-${stamp()}.json`, 'application/json');
 });
 
+// ── Copy CSV to clipboard ──────────────────────────────────────────────────
+btnCopy.addEventListener('click', async () => {
+  let csv = '';
+  try { const r = await sendToBg({ action: 'getCSV' }); csv = r?.csv || ''; } catch (_) { }
+  if (!csv) {
+    const s = await chrome.storage.local.get('leads');
+    csv = leadsToCSV(s.leads || []);
+  }
+  if (!csv) { showStatus('No data to copy'); return; }
+  try {
+    await navigator.clipboard.writeText(csv);
+    showStatus('CSV copied to clipboard!');
+    setTimeout(() => showStatus(''), 2000);
+  } catch (_) {
+    // Fallback for extensions that can't use clipboard API
+    const ta = document.createElement('textarea');
+    ta.value = csv;
+    ta.style.position = 'fixed'; ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    showStatus('CSV copied to clipboard!');
+    setTimeout(() => showStatus(''), 2000);
+  }
+});
+
 // ── Send message to background worker ──────────────────────────────────────
 function sendToBg(msg) {
   return new Promise((res, rej) => {
@@ -219,9 +272,10 @@ function escCSV(v) {
 }
 
 function leadsToCSV(leads) {
-  const h = ['Business Name', 'Rating', 'Review Count', 'Category', 'Address', 'Phone', 'Email', 'Website', 'Hours', 'Google Maps URL'];
+  const h = ['Business Name', 'Rating', 'Review Count', 'Category', 'Address', 'Phone', 'Email', 'Website', 'Hours', 'Plus Code', 'Latitude', 'Longitude', 'Place ID', 'Services', 'Top Review', 'Google Maps URL'];
   const rows = leads.map(l =>
-    [l.name, l.rating, l.reviewCount, l.category, l.address, l.phone, l.email, l.website, l.hours, l.mapsUrl]
+    [l.name, l.rating, l.reviewCount, l.category, l.address, l.phone, l.email, l.website, l.hours,
+    l.plusCode || '', l.latitude || '', l.longitude || '', l.placeId || '', l.services || '', l.topReview || '', l.mapsUrl]
       .map(escCSV).join(',')
   );
   return [h.join(','), ...rows].join('\r\n');
